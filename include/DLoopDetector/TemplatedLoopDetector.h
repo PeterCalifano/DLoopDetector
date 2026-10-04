@@ -552,6 +552,7 @@ namespace DLoopDetector
                 case ERetrievalStatus::local_exclusion:
                     return CLOSE_MATCHES_ONLY;
                 case ERetrievalStatus::no_database_results:
+                case ERetrievalStatus::no_eligible_candidates:
                     return NO_DB_RESULTS;
                 case ERetrievalStatus::below_score_threshold:
                     return LOW_SCORES;

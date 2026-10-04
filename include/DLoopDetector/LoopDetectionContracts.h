@@ -28,13 +28,14 @@ namespace DLoopDetector
     /** @brief Outcome of candidate retrieval before geometric verification. */
     enum class ERetrievalStatus
     {
-        candidate_ready,          ///< Candidate passed BoW, island, and temporal gates.
-        local_exclusion,          ///< No old entry lies outside the local exclusion window.
-        no_database_results,      ///< No eligible entry shares a non-stopped word.
-        below_score_threshold,    ///< All database results fell below the score gate.
-        no_islands,               ///< No result island met its minimum match count.
-        temporal_inconsistency,   ///< Candidate island lacks required temporal support.
-        duplicate_frame,          ///< External frame ID has already been processed.
+        candidate_ready,         ///< Candidate passed BoW, island, and temporal gates.
+        local_exclusion,         ///< No old entry lies outside the local exclusion window.
+        no_database_results,     ///< No eligible entry shares a non-stopped word.
+        no_eligible_candidates,  ///< Explicit frame-ID exclusions removed every result.
+        below_score_threshold,   ///< All database results fell below the score gate.
+        no_islands,              ///< No result island met its minimum match count.
+        temporal_inconsistency,  ///< Candidate island lacks required temporal support.
+        duplicate_frame,         ///< External frame ID has already been processed.
         insufficient_descriptors ///< Descriptor batch was empty or gated by a composer.
     };
 

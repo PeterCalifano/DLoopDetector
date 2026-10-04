@@ -81,12 +81,13 @@ namespace DLoopDetector
          * @brief Query old entries, update temporal state, then insert the current frame.
          * @param frame_id Application-owned frame identifier.
          * @param descriptors Non-empty descriptor batch for the current frame.
+         * @param excluded_frame_ids External frame IDs to omit before the result cap and gates.
          * @return Retrieval status, optional external candidate ID, score, and insertion decision.
          * @throws std::invalid_argument If a descriptor violates its policy contract.
          */
-        [[nodiscard]] SCandidateRetrievalResult Process(
-            const FrameId frame_id,
-            const std::span<const Descriptor> descriptors)
+        [[nodiscard]] SCandidateRetrievalResult
+        Process(const FrameId frame_id, const std::span<const Descriptor> descriptors,
+                const std::span<const FrameId> excluded_frame_ids = {})
         {
             SCandidateRetrievalResult result;
             result.query_frame_id = frame_id;
@@ -121,12 +122,14 @@ namespace DLoopDetector
                 throw std::overflow_error("Candidate database exceeds DBoW query ID capacity.");
             }
 
-            // Query the bounded database prefix before inserting the current frame.
+            // A caller exclusion can hide an eligible result behind the database cap.
+            // Query the full eligible prefix only in that case, then filter and cap.
             DBoW2::QueryResults query_results;
-            database_.query(
-                descriptors, query_results,
-                static_cast<int>(parameters_.maximum_database_results),
-                static_cast<int>(eligible_count));
+            database_.query(descriptors, query_results,
+                            excluded_frame_ids.empty()
+                                ? static_cast<int>(parameters_.maximum_database_results)
+                                : 0,
+                            static_cast<int>(eligible_count));
 
             if (query_results.empty())
             {
@@ -134,6 +137,25 @@ namespace DLoopDetector
                 ResetTemporalWindow();
                 Insert(frame_id, descriptors, result);
                 return result;
+            }
+
+            if (!excluded_frame_ids.empty())
+            {
+                const std::unordered_set<FrameId> excluded(excluded_frame_ids.begin(),
+                                                           excluded_frame_ids.end());
+                std::erase_if(query_results, [this, &excluded](const DBoW2::Result &candidate)
+                              { return excluded.contains(ExternalFrameId(candidate.Id)); });
+
+                if (query_results.empty())
+                {
+                    result.status = ERetrievalStatus::no_eligible_candidates;
+                    ResetTemporalWindow();
+                    Insert(frame_id, descriptors, result);
+                    return result;
+                }
+
+                query_results.resize(
+                    std::min(query_results.size(), parameters_.maximum_database_results));
             }
 
             // Normalize and filter every scoring mode through the public similarity contract.
