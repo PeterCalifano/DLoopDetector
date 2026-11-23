@@ -153,12 +153,82 @@ namespace DLoopDetector
                 query_points.push_back(query_keypoints[match.query_index]);
             }
 
+            // Verify the matched rows, then map each inlier row back to its descriptor indices.
+            result = verifyMatchedPoints(reference_points, query_points);
+            for (auto &[reference_index, query_index] : result.inlier_index_pairs)
+            {
+                reference_index = matches[reference_index].reference_index;
+                query_index = matches[query_index].query_index;
+            }
+            return result;
+        }
+
+        /**
+         * @brief Verify pixel pairs that the caller has already matched.
+         * @details Run the same fundamental-matrix RANSAC and inlier gate as verifyPoints, without
+         *          descriptor matching. Row i of reference_points and row i of query_points form
+         *          one correspondence. The method does not check that each feature appears only
+         *          once, so a repeated row counts as another correspondence.
+         *
+         *          The RANSAC result depends on row order. verifyPoints gives the same status and
+         *          inlier rows when the rows hold the pixels of its matches in its order: ascending
+         *          reference descriptor index, after the ratio test and the one-query-per-reference
+         *          rule. verifyPoints then reports descriptor indices instead of row indices.
+         *
+         *          Below 15 pairs, OpenCV's findFundamentalMat runs LMedS instead of RANSAC, so
+         *          maximum_reprojection_error does not select the inliers in that case.
+         *
+         *          The method does not shift the pixels; OpenCV converts them to float internally.
+         *          A caller that later uses a camera matrix must pass pixels in its convention.
+         * @param reference_points Reference image pixels, one per correspondence.
+         * @param query_points Query image pixels, aligned row by row with reference_points.
+         * @return Verification outcome. On acceptance, inlier_index_pairs holds (i, i) for each
+         *         inlier row i, in ascending order.
+         * @throws std::invalid_argument If the two counts differ or a coordinate is nonfinite.
+         * @throws std::length_error If the pair count exceeds the int range of OpenCV sizes.
+         */
+        [[nodiscard]] SGeometricVerificationResult
+        verifyMatchedPoints(const std::span<const cv::Point2d> reference_points,
+                            const std::span<const cv::Point2d> query_points) const
+        {
+            // Require equal counts, a count that fits OpenCV's int sizes, and finite pixels.
+            if (reference_points.size() != query_points.size())
+            {
+                throw std::invalid_argument("Matched pixel counts differ.");
+            }
+            if (reference_points.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            {
+                throw std::length_error("Matched pixel count exceeds OpenCV dimensions.");
+            }
+            for (std::size_t index = 0; index < reference_points.size(); ++index)
+            {
+                if (!std::isfinite(reference_points[index].x) ||
+                    !std::isfinite(reference_points[index].y) ||
+                    !std::isfinite(query_points[index].x) || !std::isfinite(query_points[index].y))
+                {
+                    throw std::invalid_argument("Matched pixel coordinates must be finite.");
+                }
+            }
+
+            SGeometricVerificationResult result;
+            result.correspondence_count = reference_points.size();
+            if (reference_points.size() < parameters_.minimum_correspondences)
+            {
+                result.status = EGeometricVerificationStatus::insufficient_matches;
+                return result;
+            }
+
+            // Wrap the caller's points without copying; findFundamentalMat only reads them.
+            const cv::Mat reference_view(static_cast<int>(reference_points.size()), 1, CV_64FC2,
+                                         const_cast<cv::Point2d *>(reference_points.data()));
+            const cv::Mat query_view(static_cast<int>(query_points.size()), 1, CV_64FC2,
+                                     const_cast<cv::Point2d *>(query_points.data()));
+
             // Estimate one fundamental model and reject malformed or rank-deficient results.
             cv::Mat inlier_mask;
             const cv::Mat fundamental_matrix = cv::findFundamentalMat(
-                reference_points, query_points, cv::FM_RANSAC,
-                parameters_.maximum_reprojection_error, parameters_.ransac_confidence,
-                parameters_.maximum_ransac_iterations, inlier_mask);
+                reference_view, query_view, cv::FM_RANSAC, parameters_.maximum_reprojection_error,
+                parameters_.ransac_confidence, parameters_.maximum_ransac_iterations, inlier_mask);
 
             if (isDegenerate(fundamental_matrix))
             {
@@ -167,8 +237,8 @@ namespace DLoopDetector
             }
 
             // Accept the valid model only after it reaches the configured inlier gate.
-            if (inlier_mask.type() != CV_8UC1 ||
-                inlier_mask.total() != matches.size() || !inlier_mask.isContinuous())
+            if (inlier_mask.type() != CV_8UC1 || inlier_mask.total() != reference_points.size() ||
+                !inlier_mask.isContinuous())
             {
                 result.status = EGeometricVerificationStatus::degenerate_configuration;
                 return result;
@@ -184,12 +254,11 @@ namespace DLoopDetector
                 result.inlier_index_pairs.reserve(result.inlier_count);
                 const auto *mask_values = inlier_mask.ptr<uchar>();
 
-                for (std::size_t index = 0; index < matches.size(); ++index)
+                for (std::size_t index = 0; index < reference_points.size(); ++index)
                 {
                     if (mask_values[index] != 0)
                     {
-                        result.inlier_index_pairs.emplace_back(
-                            matches[index].reference_index, matches[index].query_index);
+                        result.inlier_index_pairs.emplace_back(index, index);
                     }
                 }
             }
