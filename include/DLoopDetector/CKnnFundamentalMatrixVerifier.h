@@ -290,8 +290,9 @@ namespace DLoopDetector
 
             if (parameters_.minimum_correspondences < 8 || parameters_.minimum_inliers == 0)
             {
-                throw std::invalid_argument("Fundamental verification requires at least eight "
-                                            "correspondences and one inlier.");
+                throw std::invalid_argument(
+                    "Fundamental-matrix verification requires at least eight "
+                    "correspondences and one inlier.");
             }
 
             // A threshold must be finite and positive, a confidence finite and in (0, 1), and an
