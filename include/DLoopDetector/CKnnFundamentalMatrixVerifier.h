@@ -27,12 +27,12 @@ namespace DLoopDetector
     /** @brief Matching, RANSAC, and acceptance gates for fundamental-matrix verification. */
     struct SGeometricVerificationParameters
     {
-        double maximum_neighbor_ratio = 0.8; ///< Strict best/second-best distance ratio.
-        std::size_t minimum_correspondences = 8; ///< Matches required before RANSAC.
-        std::size_t minimum_inliers = 12; ///< Inliers required to accept a model.
+        double maximum_neighbor_ratio = 0.8;     ///< Strict best/second-best distance ratio.
+        std::size_t minimum_correspondences = 8; ///< Matched pairs required before RANSAC.
+        std::size_t minimum_inliers = 12;        ///< Inliers required to accept a model.
         double maximum_reprojection_error = 1.0; ///< RANSAC pixel-error threshold.
-        double ransac_confidence = 0.99; ///< Requested probability of a valid model.
-        int maximum_ransac_iterations = 2000; ///< Positive OpenCV RANSAC iteration cap.
+        double ransac_confidence = 0.99;         ///< Requested probability of a valid model.
+        int maximum_ransac_iterations = 2000;    ///< Positive OpenCV RANSAC iteration cap.
     };
 
     /**
@@ -43,8 +43,7 @@ namespace DLoopDetector
      *
      * @tparam TPolicy Descriptor policy supplying validation and distance operations.
      */
-    template <DBoW2::DescriptorPolicy TPolicy>
-    class CKnnFundamentalMatrixVerifier
+    template <DBoW2::DescriptorPolicy TPolicy> class CKnnFundamentalMatrixVerifier
     {
       public:
         using Policy = TPolicy;
@@ -68,14 +67,15 @@ namespace DLoopDetector
          * @param reference_descriptors Descriptors aligned one-to-one with reference keypoints.
          * @param query_keypoints Query keypoints in original-image pixel coordinates.
          * @param query_descriptors Descriptors aligned one-to-one with query keypoints.
-         * @return Explicit expected outcome plus correspondence and inlier counts.
+         * @return Counts and, on acceptance, zero-based (reference, query) feature-row pairs.
          * @throws std::invalid_argument If keypoint/descriptor counts differ or data is nonfinite.
+         * @throws std::length_error If the aligned match count exceeds OpenCV dimensions.
          */
-        [[nodiscard]] SGeometricVerificationResult verify(
-            const std::span<const cv::KeyPoint> reference_keypoints,
-            const std::span<const Descriptor> reference_descriptors,
-            const std::span<const cv::KeyPoint> query_keypoints,
-            const std::span<const Descriptor> query_descriptors) const
+        [[nodiscard]] SGeometricVerificationResult
+        verify(const std::span<const cv::KeyPoint> reference_keypoints,
+               const std::span<const Descriptor> reference_descriptors,
+               const std::span<const cv::KeyPoint> query_keypoints,
+               const std::span<const Descriptor> query_descriptors) const
         {
             if (reference_keypoints.size() != reference_descriptors.size() ||
                 query_keypoints.size() != query_descriptors.size())
@@ -98,8 +98,8 @@ namespace DLoopDetector
                 query_points.emplace_back(keypoint.pt.x, keypoint.pt.y);
             }
 
-            return verifyPoints(reference_points, reference_descriptors,
-                                query_points, query_descriptors);
+            return verifyPoints(reference_points, reference_descriptors, query_points,
+                                query_descriptors);
         }
 
         /**
@@ -108,14 +108,15 @@ namespace DLoopDetector
          * @param reference_descriptors Descriptors aligned with reference pixels.
          * @param query_keypoints Query image pixels aligned with descriptors.
          * @param query_descriptors Descriptors aligned with query pixels.
-         * @return Explicit outcome and fixed RANSAC inlier indices.
+         * @return Outcome and fixed zero-based (reference, query) feature-row pairs.
          * @throws std::invalid_argument If counts differ or any input is nonfinite.
+         * @throws std::length_error If the aligned match count exceeds OpenCV dimensions.
          */
-        [[nodiscard]] SGeometricVerificationResult verifyPoints(
-            const std::span<const cv::Point2d> reference_keypoints,
-            const std::span<const Descriptor> reference_descriptors,
-            const std::span<const cv::Point2d> query_keypoints,
-            const std::span<const Descriptor> query_descriptors) const
+        [[nodiscard]] SGeometricVerificationResult
+        verifyPoints(const std::span<const cv::Point2d> reference_keypoints,
+                     const std::span<const Descriptor> reference_descriptors,
+                     const std::span<const cv::Point2d> query_keypoints,
+                     const std::span<const Descriptor> query_descriptors) const
         {
             // Validate both frame contracts once before entering quadratic matching.
             validateFrame(reference_keypoints, reference_descriptors, "reference");
@@ -132,7 +133,7 @@ namespace DLoopDetector
 
             // Retain ratio-tested matches with at most one query per reference descriptor.
             std::vector<SDescriptorMatch> matches =
-                matchUnique(reference_descriptors, query_descriptors);
+                matchByRatioWithUniqueReferences(reference_descriptors, query_descriptors);
             result.correspondence_count = matches.size();
 
             if (matches.size() < parameters_.minimum_correspondences)
@@ -153,12 +154,13 @@ namespace DLoopDetector
                 query_points.push_back(query_keypoints[match.query_index]);
             }
 
-            // Verify the matched rows, then map each inlier row back to its descriptor indices.
+            // Verify the matched rows. Each inlier comes back as (row, row); replace it with the
+            // descriptor indices of that row's match.
             result = verifyMatchedPoints(reference_points, query_points);
-            for (auto &[reference_index, query_index] : result.inlier_index_pairs)
+            for (auto &inlier_pair : result.inlier_index_pairs)
             {
-                reference_index = matches[reference_index].reference_index;
-                query_index = matches[query_index].query_index;
+                const SDescriptorMatch &match = matches[inlier_pair.first];
+                inlier_pair = {match.reference_index, match.query_index};
             }
             return result;
         }
@@ -202,9 +204,8 @@ namespace DLoopDetector
             }
             for (std::size_t index = 0; index < reference_points.size(); ++index)
             {
-                if (!std::isfinite(reference_points[index].x) ||
-                    !std::isfinite(reference_points[index].y) ||
-                    !std::isfinite(query_points[index].x) || !std::isfinite(query_points[index].y))
+                if (!hasFiniteCoordinates(reference_points[index]) ||
+                    !hasFiniteCoordinates(query_points[index]))
                 {
                     throw std::invalid_argument("Matched pixel coordinates must be finite.");
                 }
@@ -224,42 +225,45 @@ namespace DLoopDetector
             const cv::Mat query_view(static_cast<int>(query_points.size()), 1, CV_64FC2,
                                      const_cast<cv::Point2d *>(query_points.data()));
 
-            // Estimate one fundamental model and reject malformed or rank-deficient results.
+            // Estimate one fundamental matrix and reject malformed or rank-deficient results.
             cv::Mat inlier_mask;
             const cv::Mat fundamental_matrix = cv::findFundamentalMat(
                 reference_view, query_view, cv::FM_RANSAC, parameters_.maximum_reprojection_error,
                 parameters_.ransac_confidence, parameters_.maximum_ransac_iterations, inlier_mask);
 
-            if (isDegenerate(fundamental_matrix))
+            if (isDegenerateFundamentalMatrix(fundamental_matrix))
             {
                 result.status = EGeometricVerificationStatus::degenerate_configuration;
                 return result;
             }
 
-            // Accept the valid model only after it reaches the configured inlier gate.
+            // Treat a mask without one flag per pair as a degenerate result.
             if (inlier_mask.type() != CV_8UC1 || inlier_mask.total() != reference_points.size() ||
                 !inlier_mask.isContinuous())
             {
                 result.status = EGeometricVerificationStatus::degenerate_configuration;
                 return result;
             }
+
+            // Reject the model below the configured inlier gate.
             result.inlier_count = static_cast<std::size_t>(cv::countNonZero(inlier_mask));
-            result.status = result.inlier_count >= parameters_.minimum_inliers
-                                ? EGeometricVerificationStatus::accepted
-                                : EGeometricVerificationStatus::ransac_rejected;
-
-            if (result.accepted())
+            if (result.inlier_count < parameters_.minimum_inliers)
             {
-                // Expose the fixed support set; leave final measurement fitting to the caller.
-                result.inlier_index_pairs.reserve(result.inlier_count);
-                const auto *mask_values = inlier_mask.ptr<uchar>();
+                result.status = EGeometricVerificationStatus::ransac_rejected;
+                return result;
+            }
 
-                for (std::size_t index = 0; index < reference_points.size(); ++index)
+            // Accept the model and expose its inliers as (row, row) pairs; the caller does the
+            // final fit.
+            result.status = EGeometricVerificationStatus::accepted;
+            result.inlier_index_pairs.reserve(result.inlier_count);
+            const auto *mask_values = inlier_mask.ptr<uchar>();
+
+            for (std::size_t index = 0; index < reference_points.size(); ++index)
+            {
+                if (mask_values[index] != 0)
                 {
-                    if (mask_values[index] != 0)
-                    {
-                        result.inlier_index_pairs.emplace_back(index, index);
-                    }
+                    result.inlier_index_pairs.emplace_back(index, index);
                 }
             }
 
@@ -284,29 +288,38 @@ namespace DLoopDetector
                 throw std::invalid_argument("maximum_neighbor_ratio must be in (0, 1).");
             }
 
-            if (parameters_.minimum_correspondences < 8 ||
-                parameters_.minimum_inliers == 0)
+            if (parameters_.minimum_correspondences < 8 || parameters_.minimum_inliers == 0)
             {
-                throw std::invalid_argument(
-                    "Fundamental verification requires at least eight "
-                    "correspondences and one inlier.");
+                throw std::invalid_argument("Fundamental verification requires at least eight "
+                                            "correspondences and one inlier.");
             }
 
-            if (!std::isfinite(parameters_.maximum_reprojection_error) ||
-                !(parameters_.maximum_reprojection_error > 0.0) ||
-                !std::isfinite(parameters_.ransac_confidence) ||
-                !(parameters_.ransac_confidence > 0.0 &&
-                  parameters_.ransac_confidence < 1.0) ||
-                parameters_.maximum_ransac_iterations <= 0)
+            // A threshold must be finite and positive, a confidence finite and in (0, 1), and an
+            // iteration limit positive.
+            const auto valid_threshold = [](const double threshold)
+            { return std::isfinite(threshold) && threshold > 0.0; };
+            const auto valid_confidence = [](const double confidence)
+            { return std::isfinite(confidence) && confidence > 0.0 && confidence < 1.0; };
+            const auto valid_iteration_limit = [](const int limit) { return limit > 0; };
+
+            // Reject any parameter that fails its check.
+            if (!valid_threshold(parameters_.maximum_reprojection_error) ||
+                !valid_confidence(parameters_.ransac_confidence) ||
+                !valid_iteration_limit(parameters_.maximum_ransac_iterations))
             {
                 throw std::invalid_argument("Invalid fundamental-matrix RANSAC parameters.");
             }
         }
 
-        static void validateFrame(
-            const std::span<const cv::Point2d> keypoints,
-            const std::span<const Descriptor> descriptors,
-            const char *frame_name)
+        /** @brief Return true when both image coordinates of a point are finite. */
+        [[nodiscard]] static bool hasFiniteCoordinates(const cv::Point2d &point)
+        {
+            return std::isfinite(point.x) && std::isfinite(point.y);
+        }
+
+        static void validateFrame(const std::span<const cv::Point2d> keypoints,
+                                  const std::span<const Descriptor> descriptors,
+                                  const char *frame_name)
         {
             if (keypoints.size() != descriptors.size())
             {
@@ -317,7 +330,7 @@ namespace DLoopDetector
             // Reject nonfinite image coordinates before invoking OpenCV geometry.
             for (const cv::Point2d &keypoint : keypoints)
             {
-                if (!std::isfinite(keypoint.x) || !std::isfinite(keypoint.y))
+                if (!hasFiniteCoordinates(keypoint))
                 {
                     throw std::invalid_argument(std::string(frame_name) +
                                                 " keypoints contain nonfinite coordinates.");
@@ -337,24 +350,23 @@ namespace DLoopDetector
          * @param query_descriptors Query descriptors matched against the reference set.
          * @return Deterministic matches containing at most one query per reference descriptor.
          */
-        [[nodiscard]] std::vector<SDescriptorMatch> matchUnique(
-            const std::span<const Descriptor> reference_descriptors,
-            const std::span<const Descriptor> query_descriptors) const
+        [[nodiscard]] std::vector<SDescriptorMatch>
+        matchByRatioWithUniqueReferences(const std::span<const Descriptor> reference_descriptors,
+                                         const std::span<const Descriptor> query_descriptors) const
         {
             constexpr std::size_t no_query = std::numeric_limits<std::size_t>::max();
 
             // Initialize one deterministic winner slot for every reference descriptor.
             std::vector<SDescriptorMatch> best_matches(reference_descriptors.size());
-            for (std::size_t reference_index = 0;
-                 reference_index < best_matches.size(); ++reference_index)
+            for (std::size_t reference_index = 0; reference_index < best_matches.size();
+                 ++reference_index)
             {
-                best_matches[reference_index] = {
-                    reference_index, no_query, std::numeric_limits<double>::infinity()};
+                best_matches[reference_index] = {reference_index, no_query,
+                                                 std::numeric_limits<double>::infinity()};
             }
 
             // Scan references in index order; keep the first on equal distances.
-            for (std::size_t query_index = 0;
-                 query_index < query_descriptors.size(); ++query_index)
+            for (std::size_t query_index = 0; query_index < query_descriptors.size(); ++query_index)
             {
                 std::size_t best_index = 0;
                 double best_distance = std::numeric_limits<double>::infinity();
@@ -390,9 +402,8 @@ namespace DLoopDetector
             }
 
             // Discard unmatched slots after retaining one deterministic query per reference.
-            std::erase_if(best_matches, [no_query](const SDescriptorMatch &match) {
-                return match.query_index == no_query;
-            });
+            std::erase_if(best_matches, [no_query](const SDescriptorMatch &match)
+                          { return match.query_index == no_query; });
 
             return best_matches;
         }
@@ -402,7 +413,7 @@ namespace DLoopDetector
          * @param fundamental_matrix OpenCV model returned by RANSAC.
          * @return True when the matrix cannot support geometric verification.
          */
-        [[nodiscard]] static bool isDegenerate(const cv::Mat &fundamental_matrix)
+        [[nodiscard]] static bool isDegenerateFundamentalMatrix(const cv::Mat &fundamental_matrix)
         {
             if (fundamental_matrix.empty() || fundamental_matrix.rows != 3 ||
                 fundamental_matrix.cols != 3 || fundamental_matrix.type() != CV_64FC1 ||
@@ -411,19 +422,21 @@ namespace DLoopDetector
                 return true;
             }
 
-            // Require two significant singular values for a usable fundamental model.
+            // Require two significant singular values: a usable fundamental matrix has rank two.
             cv::SVD decomposition(fundamental_matrix, cv::SVD::NO_UV);
             const double largest = decomposition.w.at<double>(0);
             const double second = decomposition.w.at<double>(1);
 
+            // Treat F as rank one when the second singular value is below 1e-9 of the largest.
+            constexpr double kRelativeRankTolerance = 1.0e-9;
             return largest <= std::numeric_limits<double>::epsilon() ||
-                   second <= largest * 1.0e-9;
+                   second <= largest * kRelativeRankTolerance;
         }
 
         SGeometricVerificationParameters parameters_;
     };
 
-    static_assert(GeometricVerifier<
-                  CKnnFundamentalMatrixVerifier<DBoW2::FixedFloatDescriptorPolicy<1>>,
-                  DBoW2::FixedFloatDescriptorPolicy<1>>);
+    static_assert(
+        GeometricVerifier<CKnnFundamentalMatrixVerifier<DBoW2::FixedFloatDescriptorPolicy<1>>,
+                          DBoW2::FixedFloatDescriptorPolicy<1>>);
 } // namespace DLoopDetector
